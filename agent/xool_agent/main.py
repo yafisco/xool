@@ -1,7 +1,8 @@
-"""Point d'entrée de l'agent : collecte une mesure, l'envoie, attend, recommence."""
+"""Point d'entrée de l'agent : collecte une mesure, la met en file, vide la file, recommence."""
 
 import logging
 import signal
+import sqlite3
 import sys
 import time
 from collections.abc import Callable
@@ -10,8 +11,9 @@ from urllib.parse import urlsplit
 
 import requests
 
-from xool_agent.client import send
-from xool_agent.collect import collect
+from xool_agent.buffer import DEFAULT_BUFFER_PATH, Buffer, buffer_capacity
+from xool_agent.client import Status, send
+from xool_agent.collect import Measure, collect
 from xool_agent.config import Config, ConfigError, load_config
 
 logger = logging.getLogger("xool_agent")
@@ -19,28 +21,80 @@ logger = logging.getLogger("xool_agent")
 # Durée de la toute première mesure du CPU (voir `collect`).
 FIRST_CPU_SAMPLE_SECONDS = 1.0
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# Mesures par requête. L'API en accepte jusqu'à 1000 : on garde de la marge pour les
+# connexions lentes, où une grosse requête risque de dépasser le délai de lecture.
+BATCH_SIZE = 500
 
 
-def run_cycle(session: requests.Session, config: Config, cpu_interval: float | None) -> bool:
-    """Un tour : une mesure collectée, puis envoyée. Renvoie True si l'API l'a acceptée."""
-    measure = collect(cpu_interval)
-    sent = send(session, config, [measure])
-    if sent:
-        logger.info(
-            "Mesure envoyée : cpu %s %%, ram %s %%, disque %s %%",
-            measure["cpu"],
-            measure["ram"],
-            measure["disk"],
-        )
-    else:
-        # Le tampon hors connexion (T6) gardera ces mesures au lieu de les perdre.
-        logger.warning("Mesure de %s non envoyée : elle est perdue.", measure["time"])
+def send_one_by_one(
+    session: requests.Session, config: Config, buffer: Buffer, batch: list[tuple[int, Measure]]
+) -> tuple[int, bool]:
+    """Renvoie un lot refusé mesure par mesure, pour isoler la ou les mesures fautives.
+
+    Les mesures acceptées quittent la file, les mesures refusées partent dans `rejected`.
+    Renvoie (mesures acceptées, False si l'API est devenue injoignable en cours de route).
+    """
+    sent = 0
+    for row_id, measure in batch:
+        result = send(session, config, [measure])
+        if result.status is Status.RETRY:
+            return sent, False
+        if result.status is Status.SENT:
+            buffer.delete([row_id])
+            sent += 1
+        else:
+            buffer.reject(row_id, result.detail)
+            logger.error("Mesure de %s refusée par l'API, mise de côté.", measure.get("time"))
+    return sent, True
+
+
+def flush(session: requests.Session, config: Config, buffer: Buffer) -> int:
+    """Envoie la file par lots, des plus anciennes aux plus récentes.
+
+    S'arrête quand la file est vide ou au premier échec passager.
+    Renvoie le nombre de mesures acceptées par l'API.
+    """
+    sent = 0
+    while batch := buffer.oldest(BATCH_SIZE):
+        result = send(session, config, [measure for _, measure in batch])
+        if result.status is Status.SENT:
+            buffer.delete([row_id for row_id, _ in batch])
+            sent += len(batch)
+        elif result.status is Status.RETRY:
+            break
+        else:
+            # Un lot refusé en entier bloquerait la file pour toujours : on l'éclate.
+            accepted, api_reachable = send_one_by_one(session, config, buffer, batch)
+            sent += accepted
+            if not api_reachable:
+                break
     return sent
+
+
+def run_cycle(
+    session: requests.Session, config: Config, buffer: Buffer, cpu_interval: float | None
+) -> None:
+    """Un tour : une mesure collectée et mise en file, puis la file envoyée."""
+    try:
+        dropped = buffer.push(collect(cpu_interval))
+        if dropped:
+            logger.warning("File pleine : %s mesure(s) parmi les plus anciennes perdues.", dropped)
+    except Exception:
+        # Même sans nouvelle mesure, les mesures en attente doivent partir.
+        logger.exception("Collecte en échec, envoi de la file quand même.")
+
+    sent = flush(session, config, buffer)
+    waiting = buffer.count()
+    if waiting:
+        logger.warning("%s mesure(s) envoyée(s), %s en attente dans la file.", sent, waiting)
+    else:
+        logger.info("%s mesure(s) envoyée(s), file vide.", sent)
 
 
 def run(
     config: Config,
     session: requests.Session,
+    buffer: Buffer,
     *,
     sleep: Callable[[float], None] = time.sleep,
     max_cycles: int | None = None,
@@ -51,9 +105,9 @@ def run(
     cycles = 0
     while True:
         try:
-            run_cycle(session, config, cpu_interval)
+            run_cycle(session, config, buffer, cpu_interval)
         except Exception:
-            # Un tour raté (capteur, disque, bug) ne doit pas arrêter la supervision.
+            # Un tour raté (disque plein, bug) ne doit pas arrêter la supervision.
             # Ctrl+C n'est pas une `Exception` : il traverse et arrête bien l'agent.
             logger.exception("Tour en échec, l'agent continue.")
         cpu_interval = None
@@ -91,16 +145,24 @@ def main() -> int:
         logger.error("Configuration invalide : %s", error)
         return 2
 
+    try:
+        buffer = Buffer(DEFAULT_BUFFER_PATH, buffer_capacity(config.interval_seconds))
+    except sqlite3.Error as error:
+        logger.error("Impossible d'ouvrir la file %s : %s", DEFAULT_BUFFER_PATH, error)
+        return 3
+
     warn_if_insecure(config)
     signal.signal(signal.SIGTERM, _stop)
     logger.info(
-        "Agent Xool démarré : envoi vers %s toutes les %s s (Ctrl+C pour arrêter)",
+        "Agent Xool démarré : envoi vers %s toutes les %s s, %s mesure(s) en attente "
+        "(Ctrl+C pour arrêter)",
         config.api_url,
         config.interval_seconds,
+        buffer.count(),
     )
     try:
-        with requests.Session() as session:
-            run(config, session)
+        with buffer, requests.Session() as session:
+            run(config, session, buffer)
     except KeyboardInterrupt:
         logger.info("Arrêt demandé : agent arrêté proprement.")
     return 0

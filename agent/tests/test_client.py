@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from xool_agent.client import send
+from xool_agent.client import SendResult, Status, send
 from xool_agent.collect import Measure
 from xool_agent.config import Config
 
@@ -34,7 +34,7 @@ class FakeSession:
 def test_batch_is_posted_with_the_agent_key() -> None:
     session = FakeSession(status_code=201)
 
-    assert send(session, CONFIG, [MEASURE]) is True
+    assert send(session, CONFIG, [MEASURE]) == SendResult(Status.SENT)
 
     url, kwargs = session.calls[0]
     assert url == "http://127.0.0.1:8000/metrics"
@@ -50,17 +50,27 @@ def test_batch_is_posted_with_the_agent_key() -> None:
     [requests.ConnectionError("connexion refusée"), requests.Timeout("trop long")],
     ids=["api_coupee", "api_muette"],
 )
-def test_network_error_returns_false(error: Exception) -> None:
+def test_network_error_means_retry_later(error: Exception) -> None:
     session = FakeSession(error=error)
 
-    assert send(session, CONFIG, [MEASURE]) is False
+    assert send(session, CONFIG, [MEASURE]).status is Status.RETRY
 
 
-@pytest.mark.parametrize("status_code", [302, 401, 422, 500])
-def test_refused_batch_returns_false(status_code: int) -> None:
-    session = FakeSession(status_code=status_code, text="refus")
+@pytest.mark.parametrize("status_code", [302, 401, 404, 429, 500, 503])
+def test_server_side_failure_means_retry_later(status_code: int) -> None:
+    session = FakeSession(status_code=status_code, text="indisponible")
 
-    assert send(session, CONFIG, [MEASURE]) is False
+    assert send(session, CONFIG, [MEASURE]).status is Status.RETRY
+
+
+@pytest.mark.parametrize("status_code", [400, 413, 422])
+def test_invalid_content_means_rejected(status_code: int) -> None:
+    session = FakeSession(status_code=status_code, text="cpu hors bornes")
+
+    result = send(session, CONFIG, [MEASURE])
+
+    assert result.status is Status.REJECTED
+    assert result.detail == f"HTTP {status_code} cpu hors bornes"
 
 
 def test_key_is_never_logged(caplog: pytest.LogCaptureFixture) -> None:

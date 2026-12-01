@@ -15,6 +15,7 @@ build/
 # Agent
 agent/config.toml
 xool_buffer.db
+xool_buffer.db-*
 *.sqlite3
 
 # ML
