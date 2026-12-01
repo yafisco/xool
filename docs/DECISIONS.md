@@ -61,3 +61,18 @@ qui n'est pas développeur.
 embarquer chez le client pour un format moins naturel sur un poste Windows.
 **Conséquence** : l'agent ne lit pas le `.env` racine, réservé à l'API et à Docker. `config.toml`
 contient la clé : il est ignoré par Git et ne doit jamais être partagé.
+
+## D008 — Lot refusé par l'API : renvoi mesure par mesure
+
+**Date** : 2026-12-01
+**Contexte** : l'API refuse un lot entier (422) dès qu'une seule mesure est invalide. Renvoyé tel
+quel, ce lot bloquerait la file de l'agent pour toujours.
+**Décision** : sur un 400, 413 ou 422, l'agent renvoie ce lot mesure par mesure. Les mesures
+acceptées quittent la file, celles refusées une à une passent dans la table `rejected` du fichier
+SQLite, avec la réponse de l'API (les 1000 dernières sont gardées). Tous les autres échecs (réseau,
+5xx, 401, 429) gardent le lot pour un nouvel essai au tour suivant.
+**Alternatives écartées** : supprimer le lot entier (perte de mesures valides) ; le couper en deux
+récursivement (moins de requêtes, mais plus dur à lire et à tester pour un cas rare, puisque
+`collect()` borne déjà les valeurs).
+**Conséquence** : une mesure rejetée n'est jamais perdue en silence : elle reste lisible dans
+`xool_buffer.db`. La file SQLite est en mode WAL, plus rapide sous Windows à sécurité égale.

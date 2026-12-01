@@ -3,7 +3,8 @@
 Petit programme installé sur une machine à surveiller. Toutes les 60 secondes, il mesure l'état
 de la machine (CPU, RAM, disque, température, durée depuis le démarrage) et l'envoie à l'API Xool.
 
-Il fonctionne sous Windows et Linux.
+Il fonctionne sous Windows et Linux. Si l'API est injoignable, les mesures attendent dans une
+file locale et partent dès que la connexion revient.
 
 ## Lancer
 
@@ -53,19 +54,40 @@ sur le réseau. L'agent l'écrit dans ses logs au démarrage.
 | `uptime_h` | `psutil.boot_time` | Heures depuis le démarrage |
 | `online` | toujours `true` | Une machine qui répond est en ligne |
 
+## File d'attente hors connexion
+
+Chaque mesure est d'abord écrite dans `xool_buffer.db` (SQLite, à côté de `config.toml`,
+ignoré par Git), puis la file est envoyée par lots de 500, des plus anciennes aux plus récentes.
+
+- Une mesure ne quitte la file qu'après une réponse 2xx de l'API : une coupure de réseau ou de
+  courant ne fait rien perdre.
+- Si l'agent s'arrête entre la réponse de l'API et la suppression, le lot est renvoyé au
+  redémarrage. L'API ignore les mesures déjà reçues (D006) : pas de doublon en base.
+- La file garde au plus 7 jours de mesures (10 080 à une mesure par minute). Au-delà, les plus
+  anciennes sont supprimées, avec un avertissement dans les logs.
+- Un lot refusé par l'API (400, 413, 422) est renvoyé mesure par mesure. Les mesures refusées
+  une à une passent dans la table `rejected` du même fichier, avec la réponse de l'API, pour ne
+  pas bloquer la file. Seules les 1000 dernières sont gardées.
+
+Pour regarder la file :
+
+```bash
+sqlite3 xool_buffer.db "SELECT COUNT(*) FROM queue"
+sqlite3 xool_buffer.db "SELECT rejected_at, reason, payload FROM rejected"
+```
+
 ## Comportement en cas de problème
 
 | Situation | Ce que fait l'agent |
 |---|---|
-| API injoignable ou muette | Il l'écrit dans les logs et réessaie au tour suivant |
-| Clé refusée (401) | Erreur dans les logs, il continue de tourner |
-| Lot refusé (422, 500) | Avertissement avec le début de la réponse |
-| Erreur pendant la collecte | L'erreur est loggée, l'agent continue |
+| API injoignable, muette ou en erreur (5xx, 429) | Les mesures restent en file, nouvel essai au tour suivant |
+| Clé refusée (401) | Erreur dans les logs, les mesures restent en file |
+| Lot refusé (400, 413, 422) | Renvoi mesure par mesure, les mesures fautives sont mises de côté |
+| Erreur pendant la collecte | L'erreur est loggée, la file est quand même envoyée |
+| File pleine (7 jours sans connexion) | Les mesures les plus anciennes sont supprimées |
 | Ctrl+C ou arrêt du système | Arrêt propre, code de sortie 0 |
 | Configuration invalide | Message clair, code de sortie 2 |
-
-**Limite actuelle** : une mesure qui n'a pas pu être envoyée est perdue. Le tampon SQLite
-(tâche T6) la gardera pour la renvoyer plus tard.
+| Fichier de file impossible à ouvrir | Message clair, code de sortie 3 |
 
 ## Sécurité
 
@@ -79,8 +101,9 @@ sur le réseau. L'agent l'écrit dans ses logs au démarrage.
 |---|---|
 | `xool_agent/config.py` | Lecture et validation de la configuration |
 | `xool_agent/collect.py` | Mesure de la machine avec psutil |
+| `xool_agent/buffer.py` | File d'attente SQLite |
 | `xool_agent/client.py` | Envoi d'un lot à `POST /metrics` |
-| `xool_agent/main.py` | Boucle collecte, envoi, attente |
+| `xool_agent/main.py` | Boucle collecte, mise en file, envoi, attente |
 | `tests/` | Tests pytest, sans réseau |
 
 ## Tests et qualité
@@ -91,4 +114,4 @@ uv run ruff check . && uv run ruff format .
 ```
 
 Les tests n'ont besoin ni de l'API ni de Docker : l'envoi est remplacé par une fausse session
-HTTP, et le temps par une fausse horloge.
+HTTP, et le temps par une fausse horloge. La file SQLite est réelle, dans un dossier temporaire.

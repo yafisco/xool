@@ -4,6 +4,37 @@ Une entrée par session, la plus récente en haut.
 
 ---
 
+## 2026-12-01 — Tampon hors connexion de l'agent (session 5)
+
+**Tâche** : T6 terminée
+**Fait** :
+- `xool_agent/buffer.py` : file SQLite (stdlib), une mesure par ligne en JSON, un commit par
+  écriture, limite de 7 jours de mesures (10 080 à 60 s), les plus anciennes sacrifiées au-delà
+- `xool_agent/client.py` : `send()` renvoie `SENT`, `RETRY` ou `REJECTED` au lieu d'un booléen
+- `xool_agent/main.py` : chaque tour met la mesure en file puis vide la file par lots de 500 ;
+  suppression seulement après un 2xx ; la file part même si la collecte échoue
+- Lot refusé (400, 413, 422) : renvoi mesure par mesure, mesures fautives dans `rejected` (D008)
+- L'agent refuse de démarrer (code 3) s'il ne peut pas ouvrir sa file
+- 60 tests (20 nouveaux), file SQLite réelle dans un dossier temporaire
+- Essai réel : API coupée 10 minutes, agent tué brutalement (`taskkill /F`) pendant la coupure
+  puis relancé. Il a retrouvé ses 5 mesures en file, et au retour de l'API, 11 mesures sont
+  parties en une requête. En base : 32 mesures pour 32 minutes, aucun trou (plus grand écart
+  1 min 10 s, pendant la relance). Agent d'essai et données supprimés ensuite
+
+**Problèmes rencontrés** :
+- Pytest semblait bloqué : un commit SQLite coûtait 164 ms sur cette machine, car le mode de
+  journal par défaut crée et supprime un fichier à chaque écriture (analysé par l'antivirus).
+  Mode WAL : 48 ms. Les tests de découpage en lots utilisent des lots de 5 au lieu de 1200 lignes
+- Docker Desktop est installé dans `Y:\Docker\Desktop`, pas dans `C:\Program Files`
+- Les logs de l'agent redirigés dans un fichier sont en cp1252 sous Windows (accents illisibles
+  pour les outils qui attendent de l'UTF-8) : déjà noté pour la version service Windows
+
+**Prochaine étape** :
+- T7 : bilan de semaine (moyennes horaires sur 24 h, mise à jour de CLAUDE.md, points pour S2)
+- Mettre la clé de `mon-pc` dans `agent/config.toml` et laisser l'agent tourner 24 h pour T7
+
+---
+
 ## 2026-11-13 — Agent de collecte et d'envoi (session 4)
 
 **Tâche** : T5 terminée
@@ -176,8 +207,6 @@ Une entrée par session, la plus récente en haut.
   défaut d'asyncpg). Ajouter un délai de connexion court (5 s) dans `app/db.py`.
 - Horloge fausse côté client : `POST /metrics` accepte n'importe quelle date, y compris dans le
   futur. Décider d'une règle (refuser, corriger, signaler) quand on aura des agents sur le terrain.
-- Un lot contenant une seule mesure invalide est refusé en entier (422). Pour T6 : l'agent ne doit
-  pas renvoyer indéfiniment un lot que l'API refuse, sinon sa file reste bloquée.
 - Un équipement créé automatiquement reçoit le type `pc`. Prévoir de le corriger depuis le
   dashboard, ou de laisser l'agent l'annoncer.
 - L'agent ne mesure que le disque système. Une machine à plusieurs disques (ici C: et Y:) n'en
@@ -190,3 +219,7 @@ Une entrée par session, la plus récente en haut.
   `XOOL_INTERVAL_SECONDS`, que plus rien ne lit depuis D007. Sans effet, à retirer.
 - Au tout premier démarrage, le conteneur `db` passe « healthy » pendant l'initialisation, avant
   que la base accepte les connexions TCP. Sans effet ensuite, à garder en tête pour la CI.
+- `scripts/create_agent.py` dit encore de mettre la clé dans `XOOL_AGENT_KEY` du `.env` : depuis
+  D007, c'est `agent_key` dans `agent/config.toml`.
+- Si `xool_buffer.db` est corrompu (disque abîmé), l'agent refuse de démarrer (code 3). Sur le
+  terrain, il faudrait peut-être le mettre de côté et repartir d'une file vide.
